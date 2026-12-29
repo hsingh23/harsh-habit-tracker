@@ -31,8 +31,9 @@ Guidance for humans and AI agents working in this repository. See also
   `daysInYear`, `isLeapYear`. `LOGBOOK_MIN_DATE` (Nov 4, 2025) anchors all
   statistics.
 - Storage: `encodeYearCompact`/`decodeYearCompact` (bitset ↔ `habitsData`),
-  `loadHabits` (prefers `habitsY`, falls back to `habitsTracker`),
-  `saveHabits`/`autoSave` (writes both paths when signed in).
+  `loadHabits` (every year since `LOGBOOK_MIN_DATE`; prefers `habitsY`, falls
+  back to `habitsTracker`), `saveHabits`/`autoSave` (writes `habitsTracker` and
+  the edited years of `habitsY` when signed in).
 - Views: `renderAllViews` → `updateStats`, `renderCharts`
   (`renderWeeklyChart`, `renderHabitRadarChart`, `renderMonthlyTrendChart`,
   `renderHabitMatrixChart`), `renderRecentHabits`, `renderLogbook`,
@@ -45,8 +46,8 @@ Guidance for humans and AI agents working in this repository. See also
 ## Commands
 
 - Local preview: `python3 -m http.server 8000` → open
-  `http://localhost:8000/index.html` (or `npx serve .`). No build, no install,
-  no test suite — everything is CDN-loaded and manual.
+  `http://localhost:8000/index.html` (or `npx serve .`). No build, no install;
+  everything is CDN-loaded. Tests: `node --test`.
 - Deployment: host the repo root at `https://habits.roomtolearn.org/` (static
   hosting). Keep canonical/OG/Twitter/JSON-LD tags pointing there; provide
   `og-image.png` at the site root.
@@ -90,7 +91,8 @@ Guidance for humans and AI agents working in this repository. See also
 
 ## Verifying changes
 
-There are no automated tests. Verify manually:
+Run `node --test` (nothing to install): it runs the script in `index.html` with
+stand-ins for the page, Firebase and Chart.js. Then verify manually:
 1. Load `index.html` signed out: demo analytics render, controls disabled.
 2. Sign in with Google: checkboxes toggle with a pop + notification; edits
    autosave (debounced) to both `habitsY` and `habitsTracker`.
