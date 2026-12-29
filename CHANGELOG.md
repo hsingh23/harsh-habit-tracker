@@ -11,6 +11,16 @@ All notable changes to this project are documented here, newest first.
 > branch `backup/pre-docs-20260908` preserves the pre-rewrite history. Hashes
 > below reflect the rewritten history.
 
+## 2026-12-29
+
+### fix: keep last year's data, correct days in summer time, honest averages
+- Load every year since `LOGBOOK_MIN_DATE` and save the year that was edited, so history survives New Year.
+- Never show or save one account's data as another's while a sign-in is loading; report failed saves.
+- Give each day one key at any hour, in summer and winter time.
+- Leave days still to come out of averages and the radar; count habits in "Total Done"; show 30 days in the 30-day trend.
+- Keep saved years readable after a habit is appended to `habitsConfig`.
+- Add `node --test` tests.
+
 ## 2025-11-06
 
 ### `0dbefb9` — feat: add pagination & week navigation for Recent tracker and Logbook

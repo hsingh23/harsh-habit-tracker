@@ -796,6 +796,8 @@
       // App State
       let currentUser = null;
       let habitsData = {};
+      let habitsUid = null; // whose data habitsData holds
+      const unsavedYears = new Set();
       let currentDayKey = "";
       let saveTimeout = null;
       let notificationQueue = [];
@@ -982,11 +984,11 @@
 
       // Date Utilities
       function getDayKey(date = new Date()) {
-        const year = date.getFullYear().toString().slice(-2);
-        const dayOfYear = Math.floor(
-          (date - new Date(date.getFullYear(), 0, 0)) / 86400000
-        );
-        return `${year}-${dayOfYear}`;
+        const year = date.getFullYear();
+        // Counted in UTC: in summer time, local midnight is less than a whole number of days after New Year
+        const dayOfYear =
+          (Date.UTC(year, date.getMonth(), date.getDate()) - Date.UTC(year, 0, 0)) / 86400000;
+        return `${String(year).slice(-2)}-${dayOfYear}`;
       }
 
       function getDateString(date) {
@@ -1001,6 +1003,15 @@
         const [year, day] = key.split("-").map(Number);
         const fullYear = 2000 + year;
         return new Date(fullYear, 0, day);
+      }
+
+      // Days that count in averages: from the start date up to today
+      function isCountedDay(date) {
+        return date >= LOGBOOK_MIN_DATE && date <= new Date();
+      }
+
+      function escapeHtml(text) {
+        return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
       }
 
       // Compression helpers for yearly storage (fits easily under 10MB)
@@ -1054,15 +1065,17 @@
         const D = daysInYear(year);
         const H = habitsConfig.length;
         const bytes = bytesFromB64(compact.h || '');
+        // Habits per day when the year was saved; ones appended to habitsConfig since then have no bits yet
+        const storedH = Math.floor((bytes.length * 8) / D);
         for (let day = 1; day <= D; day++) {
           const key = `${String(year).slice(-2)}-${day}`;
           const habits = {};
           let completed = 0;
           for (let hIdx = 0; hIdx < H; hIdx++) {
-            const bitIndex = (day - 1) * H + hIdx;
+            const bitIndex = (day - 1) * storedH + hIdx;
             const byteIndex = (bitIndex >> 3);
             const bit = (bitIndex & 7);
-            const on = byteIndex < bytes.length ? ((bytes[byteIndex] >> bit) & 1) === 1 : false;
+            const on = hIdx < storedH ? ((bytes[byteIndex] >> bit) & 1) === 1 : false;
             const id = habitsConfig[hIdx].id;
             if (on) { habits[id] = true; completed++; }
           }
@@ -1077,20 +1090,36 @@
       }
 
       // Data Management
+      function shownUid() {
+        return currentUser ? currentUser.uid : DEFAULT_DEMO_UID;
+      }
+
+      function canEdit() {
+        return currentUser && habitsUid === currentUser.uid;
+      }
+
       async function loadHabits() {
         currentDayKey = getDayKey();
 
-        const year = new Date().getFullYear();
-        const uid = currentUser ? currentUser.uid : DEFAULT_DEMO_UID;
+        const uid = shownUid();
+        const years = [];
+        for (let y = LOGBOOK_MIN_DATE.getFullYear(); y <= new Date().getFullYear(); y++) years.push(y);
         // Prefer compact yearly data
-        const compactSnap = await database.ref('habitsY').child(uid).child(String(year)).once('value');
-        if (compactSnap.exists() && compactSnap.val() && compactSnap.val().h) {
-          habitsData = decodeYearCompact(compactSnap.val(), year);
-        } else {
-          // Fallback to legacy per-day structure
-          const legacy = await database.ref('habitsTracker').child(uid).once('value');
-          habitsData = legacy.val() || {};
+        const compact = await Promise.all(years.map(async (y) =>
+          (await database.ref('habitsY').child(uid).child(String(y)).once('value')).val()));
+        let legacy = {};
+        if (compact.some((c) => !c || !c.h)) {
+          // Fallback to legacy per-day structure; Firebase drops an empty habits object
+          legacy = (await database.ref('habitsTracker').child(uid).once('value')).val() || {};
+          Object.values(legacy).forEach((day) => { day.habits = day.habits || {}; });
         }
+        if (uid !== shownUid()) return; // signed in or out meanwhile, which started its own load
+
+        habitsData = legacy;
+        years.forEach((y, i) => {
+          if (compact[i] && compact[i].h) Object.assign(habitsData, decodeYearCompact(compact[i], y));
+        });
+        habitsUid = uid;
 
         if (!habitsData[currentDayKey]) {
           habitsData[currentDayKey] = {
@@ -1105,21 +1134,34 @@
       }
 
       async function saveHabits() {
-        if (!currentUser) return; // no writes when signed out
-        // Write legacy for compatibility
-        await database.ref('habitsTracker').child(currentUser.uid).set(habitsData);
-        // Write compact yearly
-        const year = new Date().getFullYear();
-        const encoded = encodeYearCompact(habitsData, year);
-        await database.ref('habitsY').child(currentUser.uid).child(String(year)).set(encoded);
+        if (!canEdit()) return; // no writes when signed out
+        const years = [...unsavedYears];
+        unsavedYears.clear();
+        try {
+          // Write legacy for compatibility
+          await database.ref('habitsTracker').child(currentUser.uid).set(habitsData);
+          // Write compact yearly
+          for (const year of years) {
+            await database.ref('habitsY').child(currentUser.uid).child(String(year)).set(encodeYearCompact(habitsData, year));
+          }
+        } catch (error) {
+          years.forEach((year) => unsavedYears.add(year));
+          throw error;
+        }
       }
 
       // Auto-save with debouncing
-      function autoSave() {
+      function autoSave(dayKey) {
+        unsavedYears.add(getDateFromKey(dayKey).getFullYear());
         clearTimeout(saveTimeout);
         saveTimeout = setTimeout(async () => {
-          await saveHabits();
-          queueNotification("Saved", "check", "teal");
+          try {
+            await saveHabits();
+            queueNotification("Saved", "check", "teal");
+          } catch (error) {
+            console.error("Save failed", error);
+            queueNotification("Not saved. Your next change will try again.", "alert-triangle", "yellow");
+          }
         }, 1000);
       }
 
@@ -1352,7 +1394,7 @@
                                 class="input w-full"
                                 style="height: 80px; resize: none;"
                                 oninput="updateNotes('${dayKey}', this.value)"
-                            >${dayData.notes || ""}</textarea>
+                            >${escapeHtml(dayData.notes || "")}</textarea>
                         </div>
                     </div>
                 `;
@@ -1381,7 +1423,7 @@
 
       // Update notes for specific day
       function updateNotes(dayKey, value) {
-        if (!currentUser) return; // read-only when signed out
+        if (!canEdit()) return; // read-only when signed out
         if (!habitsData[dayKey]) {
           habitsData[dayKey] = {
             habits: {},
@@ -1391,7 +1433,7 @@
           };
         }
         habitsData[dayKey].notes = value;
-        autoSave();
+        autoSave(dayKey);
         renderLogbook();
       }
 
@@ -1414,7 +1456,7 @@
         const minWeekStart = new Date(LOGBOOK_MIN_DATE);
         minWeekStart.setHours(0,0,0,0);
         minWeekStart.setDate(minWeekStart.getDate() - minWeekStart.getDay());
-        const weeksSinceMinStart = Math.floor((currentWeekStart - minWeekStart) / (7 * 86400000));
+        const weeksSinceMinStart = Math.round((currentWeekStart - minWeekStart) / (7 * 86400000));
         const minOffset = -weeksSinceMinStart; // oldest allowed week from LOGBOOK_MIN_DATE
 
         // Clamp offset within current year
@@ -1488,7 +1530,7 @@
                 </div>
                 ${note ? `
                 <div class="card" style="padding: 14px; background: #fff; border: 2px solid var(--ink); box-shadow: none;">
-                  <div class="text-base" style="font-size: 18px; line-height: 1.6; white-space: pre-wrap;">${note.replace(/&/g,'&amp;').replace(/</g, '&lt;').replace(/>/g,'&gt;')}</div>
+                  <div class="text-base" style="font-size: 18px; line-height: 1.6; white-space: pre-wrap;">${escapeHtml(note)}</div>
                 </div>` : ''}
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-3">
                   <div class="card" style="padding: 12px; background: #fff;">
@@ -1527,7 +1569,7 @@
 
       // Habit Toggle
       async function toggleHabit(dayKey, habitId) {
-        if (!currentUser) return; // Only logged-in users can edit
+        if (!canEdit()) return; // Only logged-in users can edit
 
         const dayData = habitsData[dayKey];
         if (!dayData) {
@@ -1548,7 +1590,7 @@
           Boolean
         ).length;
 
-        autoSave();
+        autoSave(dayKey);
         renderAllViews();
 
         // Checkbox pop animation after re-render
@@ -1581,6 +1623,7 @@
       // Main render function
       function renderAllViews() {
         // Always render; when signed out, it's demo data (read-only)
+        currentDayKey = getDayKey(); // the page may have been open since yesterday
         renderRecentHabits();
         renderLogbook();
         renderCharts();
@@ -1618,12 +1661,13 @@
 
         // Calculate monthly average
         const currentMonth = new Date().getMonth();
+        const currentYear = new Date().getFullYear();
         let monthlyTotal = 0;
         let monthlyCount = 0;
 
         Object.entries(habitsData).forEach(([key, data]) => {
           const date = getDateFromKey(key);
-          if (date >= LOGBOOK_MIN_DATE && date.getMonth() === currentMonth) {
+          if (isCountedDay(date) && date.getMonth() === currentMonth && date.getFullYear() === currentYear) {
             monthlyTotal += (data.completed / data.total) * 100;
             monthlyCount++;
           }
@@ -1636,7 +1680,7 @@
         const today = new Date();
         const min = new Date(LOGBOOK_MIN_DATE);
         min.setHours(0,0,0,0);
-        const diff = Math.floor((today.setHours(0,0,0,0) - min) / 86400000) + 1;
+        const diff = Math.round((today.setHours(0,0,0,0) - min) / 86400000) + 1;
         document.getElementById("totalDays").textContent = diff > 0 ? diff : 0;
       }
 
@@ -1663,6 +1707,7 @@
         const labels = [];
         const data = [];
         const backgroundColors = [];
+        let habitsDone = 0;
 
         for (let i = 0; i < 7; i++) {
           const date = new Date(startOfWeek);
@@ -1675,6 +1720,7 @@
 
           labels.push(date.toLocaleDateString("en-US", { weekday: "short" }));
           data.push(score);
+          if (dayData && date >= LOGBOOK_MIN_DATE) habitsDone += dayData.completed;
 
           if (score === 100) {
             backgroundColors.push("rgba(34, 197, 94, 0.8)");
@@ -1750,18 +1796,16 @@
 
         // Update weekly stats
         const maxScore = Math.max(...data);
+        const daysSoFar = today.getDay() + 1;
         const avgScore = Math.round(
-          data.reduce((a, b) => a + b, 0) / data.length
+          data.slice(0, daysSoFar).reduce((a, b) => a + b, 0) / daysSoFar
         );
-        const totalCompleted = data.reduce((a, b) => a + b, 0);
 
         const bestDayIndex = data.indexOf(maxScore);
         document.getElementById("weekBestDay").textContent =
-          labels[bestDayIndex] || "-";
+          maxScore > 0 ? labels[bestDayIndex] : "-";
         document.getElementById("weekAvgScore").textContent = avgScore + "%";
-        document.getElementById("weekTotalCompleted").textContent = Math.round(
-          totalCompleted / habitsConfig.length
-        );
+        document.getElementById("weekTotalCompleted").textContent = habitsDone;
       }
 
       function renderHabitRadarChart() {
@@ -1781,7 +1825,7 @@
           for (let i = 0; i < 7; i++) {
             const date = new Date(startOfWeek);
             date.setDate(startOfWeek.getDate() + i);
-            if (date < LOGBOOK_MIN_DATE) continue;
+            if (!isCountedDay(date)) continue;
             const dayKey = getDayKey(date);
             const dayData = habitsData[dayKey];
             if (dayData && dayData.habits[habit.id]) {
@@ -1881,15 +1925,13 @@
             ? Math.round((dayData.completed / dayData.total) * 100)
             : 0);
 
-          if (date.getMonth() === currentMonth) {
-            labels.push(
-              date.toLocaleDateString("en-US", {
-                day: "numeric",
-                month: "short",
-              })
-            );
-            data.push(score);
-          }
+          labels.push(
+            date.toLocaleDateString("en-US", {
+              day: "numeric",
+              month: "short",
+            })
+          );
+          data.push(score);
         }
 
         charts.monthly = new Chart(ctx, {
@@ -1966,7 +2008,7 @@
         Object.entries(habitsData).forEach(([key, data]) => {
           const date = getDateFromKey(key);
           if (
-            date >= LOGBOOK_MIN_DATE &&
+            isCountedDay(date) &&
             date.getMonth() === currentMonth &&
             date.getFullYear() === currentYear
           ) {

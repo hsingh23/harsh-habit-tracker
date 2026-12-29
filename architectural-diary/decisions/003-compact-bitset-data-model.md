@@ -33,8 +33,8 @@ completed, total } }`). Loading prefers `habitsY` and falls back to legacy
 - **Critical invariant:** habit bit positions are indices into
   `habitsConfig`. Reordering the array corrupts every stored year — new
   habits may only be appended.
-- Changing habit count mid-year leaves stale bits for habits beyond the
-  current count; they are ignored by the decoder (H is read from the current
-  config).
+- H is the habit count the year was saved with. The decoder works it out from
+  the length of `h` (corrected 2026-12-29; it used the current config, so
+  appending a habit scrambled every saved year).
 - Dual-writing keeps old readers working but doubles writes; retirement of
   the legacy path is a pending decision.
